@@ -43,7 +43,7 @@ Internet ──443──> central caddy (TLS) ──> mcp (bearer auth + policy)
    docker compose up -d --build
    scripts/pair.sh 5511999999999   # pairing code. Or no argument for a terminal QR (needs qrencode)
    ```
-5. Find JIDs for the whitelist: `scripts/find-chats.sh [name]` lists the chats Evolution has seen. Contacts look like `<country><number>@s.whatsapp.net` and groups like `<id>@g.us`. If a contact also shows up as `<digits>@lid`, add that as `lid:`.
+5. Find JIDs for the whitelist: `scripts/find-chats.sh [name]` lists the chats Evolution has seen. Contacts look like `<country><number>@s.whatsapp.net` and groups like `<id>@g.us`. If a contact also shows up as `<digits>@lid`, add that as `lid:`. History is not synced on pairing, so a chat only appears after a message is sent or received in it.
 6. Connect an agent:
    ```sh
    claude mcp add --transport http whatsapp https://$DOMAIN/mcp --header "Authorization: Bearer <token>"
