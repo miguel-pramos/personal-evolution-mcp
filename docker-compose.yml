@@ -1,4 +1,5 @@
-# Only caddy publishes ports. Every other service lives on internal networks.
+# No ports published. The central Caddy (external network caddy-net) proxies to mcp;
+# every other service lives on internal networks.
 x-hardening: &hardening
   restart: unless-stopped
   security_opt: [no-new-privileges:true]
@@ -8,26 +9,6 @@ x-hardening: &hardening
     options: { max-size: "10m", max-file: "5" }
 
 services:
-  caddy:
-    <<: *hardening
-    image: caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
-    cap_add: [NET_BIND_SERVICE]
-    read_only: true
-    ports: ["80:80", "443:443", "443:443/udp"]
-    environment:
-      DOMAIN: ${DOMAIN:?set DOMAIN}
-      ACME_EMAIL: ${ACME_EMAIL:?set ACME_EMAIL}
-      MCP_IP_ALLOWLIST: ${MCP_IP_ALLOWLIST:-0.0.0.0/0 ::/0}
-    volumes:
-      - ./Caddyfile:/etc/caddy/Caddyfile:ro
-      - caddy_data:/data
-      - caddy_config:/config
-    tmpfs: [/tmp]
-    networks: [edge, app]
-    depends_on: [mcp]
-    mem_limit: 256m
-    pids_limit: 100
-
   mcp:
     <<: *hardening
     build: ./mcp
@@ -35,14 +16,17 @@ services:
     user: "1000:1000"
     environment:
       POLICY_PATH: /config/policy.yaml
-      MCP_ALLOWED_HOSTS: ${DOMAIN}
+      MCP_ALLOWED_HOSTS: ${DOMAIN:?set DOMAIN}
       EVOLUTION_URL: http://evolution:8080
       EVOLUTION_INSTANCE: ${EVOLUTION_INSTANCE:-personal}
       EVOLUTION_INSTANCE_TOKEN: ${EVOLUTION_INSTANCE_TOKEN:?set EVOLUTION_INSTANCE_TOKEN}
     volumes:
       - ./policy.yaml:/config/policy.yaml:ro
     tmpfs: [/tmp]
-    networks: [app, api]
+    networks:
+      caddy-net:
+        aliases: [whatsapp-mcp]   # unique name for the shared network
+      api: {}
     depends_on: [evolution]
     mem_limit: 256m
     pids_limit: 100
@@ -120,14 +104,11 @@ services:
     pids_limit: 200
 
 networks:
-  edge: {}                    # internet <-> caddy
+  caddy-net: { external: true }  # central caddy <-> mcp
   egress: {}                  # evolution -> WhatsApp servers
-  app: { internal: true }     # caddy <-> mcp
   api: { internal: true }     # mcp <-> evolution
   db: { internal: true }      # evolution <-> postgres
 
 volumes:
-  caddy_data:
-  caddy_config:
   evolution_instances:
   postgres_data:

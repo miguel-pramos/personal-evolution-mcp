@@ -3,11 +3,11 @@
 Self-hosted Evolution API (WhatsApp) + an MCP server that gives AI agents access **only to whitelisted chats**.
 
 ```
-Internet ──443──> caddy (TLS) ──> mcp (bearer auth + policy) ──> evolution-api ──> postgres
-                   [edge]          [app, internal]   [api, internal]   [db, internal]
+Internet ──443──> central caddy (TLS) ──> mcp (bearer auth + policy) ──> evolution-api ──> postgres
+                                [caddy-net]    [api, internal]           [db, internal]
 ```
 
-- Only Caddy publishes ports. Evolution and Postgres are never reachable from outside, and not from Caddy either.
+- This stack publishes no ports. Your central Caddy reaches only `mcp`, via the external `caddy-net` network (alias `whatsapp-mcp`). Evolution and Postgres are never reachable from outside, and not from Caddy either.
 - The MCP server uses the Evolution **instance token**, not the global key. It cannot create or delete instances.
 - Agents address chats by **alias**. They never pass a phone number or JID, so they cannot message anyone outside the whitelist.
 
@@ -23,10 +23,11 @@ Internet ──443──> caddy (TLS) ──> mcp (bearer auth + policy) ──>
 
 ## Setup (VPS)
 
-1. DNS: point `DOMAIN` (A/AAAA) at the VPS. Firewall: allow only 22, 80, 443.
+1. DNS: point `DOMAIN` (A/AAAA) at the VPS running the central Caddy. That Caddy must be attached to `caddy-net`:
    ```sh
-   ufw default deny incoming && ufw allow 22/tcp && ufw allow 80,443/tcp && ufw allow 443/udp && ufw enable
+   docker network create caddy-net   # once, if it does not exist yet
    ```
+   Add the site block from `Caddyfile` to the central Caddyfile (set the domain), then reload Caddy.
 2. Secrets:
    ```sh
    cp .env.example .env && chmod 600 .env
@@ -54,7 +55,7 @@ Internet ──443──> caddy (TLS) ──> mcp (bearer auth + policy) ──>
 - **Kill switch**: `sends_enabled: false`, then send HUP.
 - **Revoke an agent**: remove it from `policy.yaml`, then send HUP.
 - **Audit**: `docker compose logs mcp` has one JSON line per tool call (agent, tool, chat, result) and every auth failure. Message content is never logged.
-- **Restrict by IP**: set `MCP_IP_ALLOWLIST="203.0.113.4/32"` in `.env`, then `docker compose up -d caddy`.
+- **Restrict by IP**: edit the `remote_ip` matcher in the site block on the central Caddy, then reload it.
 - **Update images**: bump tag + digest in `docker-compose.yml` and `mcp/Dockerfile`.
 
 ## Security model
@@ -68,7 +69,7 @@ Internet ──443──> caddy (TLS) ──> mcp (bearer auth + policy) ──>
 | Spam / runaway agent | per-chat send rate limit, text and media caps, global kill switch |
 | SSRF via media URLs | URLs not accepted, base64 only |
 | DNS rebinding | Host header checked against `DOMAIN` |
-| Container breakout / lateral movement | `cap_drop: ALL`, `no-new-privileges`, non-root + read-only rootfs (mcp, caddy), memory/pids limits, 4 isolated networks, images pinned by digest |
+| Container breakout / lateral movement | `cap_drop: ALL`, `no-new-privileges`, non-root + read-only rootfs (mcp), memory/pids limits, isolated internal networks, images pinned by digest |
 | Evolution exposure | no published port, manager UI and docs disabled, telemetry and webhooks off, pairing via `docker compose exec` |
 
 Residual risks you accept:

@@ -51,7 +51,7 @@ async function readJson(req: IncomingMessage): Promise<unknown> {
   return JSON.parse(Buffer.concat(chunks).toString("utf8"));
 }
 
-// Caddy overwrites X-Forwarded-For with the real client IP (no trusted_proxies configured).
+// Central Caddy overwrites X-Forwarded-For with the real client IP (keep trusted_proxies unset there).
 const clientIp = (req: IncomingMessage) => (req.headers["x-forwarded-for"] as string | undefined)?.split(",")[0]?.trim() ?? req.socket.remoteAddress ?? "?";
 
 const http = createServer(async (req, res) => {

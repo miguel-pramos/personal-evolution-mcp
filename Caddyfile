@@ -1,11 +1,8 @@
-{
-	admin off
-	email {$ACME_EMAIL}
-}
-
-{$DOMAIN} {
-	# Optional: restrict to known IPs, e.g. MCP_IP_ALLOWLIST="203.0.113.4/32 10.0.0.0/8"
-	@blocked not remote_ip {$MCP_IP_ALLOWLIST:0.0.0.0/0 ::/0}
+# Site block for the central Caddy (it must be on the caddy-net network).
+# Paste into the central Caddyfile, replacing mcp.example.com with DOMAIN.
+mcp.example.com {
+	# Optional: restrict to known IPs, e.g. remote_ip 203.0.113.4/32 10.0.0.0/8
+	@blocked not remote_ip 0.0.0.0/0 ::/0
 	respond @blocked 403
 
 	header {
@@ -20,7 +17,7 @@
 	}
 
 	handle /mcp {
-		reverse_proxy mcp:3000
+		reverse_proxy whatsapp-mcp:3000
 	}
 	handle {
 		respond 404
