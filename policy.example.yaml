@@ -1,0 +1,28 @@
+# Default deny: agents only see the aliases listed under their "chats".
+# JID formats: <country+number>@s.whatsapp.net (contact), <id>@g.us (group).
+# Optional "lid": <digits>@lid, if WhatsApp stores this chat under a LID.
+# Reload without restart: docker compose kill -s HUP mcp
+
+chats:
+  joao:
+    jid: "5511999999999@s.whatsapp.net"
+    perms: [read, send_text, send_media]
+  familia:
+    jid: "120363012345678901@g.us"
+    perms: [read]
+
+agents:
+  claude:
+    # scripts/new-token.sh prints a token and its sha256. Only the hash goes here.
+    token_sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+    chats: [joao, familia]
+
+limits:
+  send_per_chat_per_min: 6
+  max_text_chars: 4000
+  max_media_bytes: 8388608
+  media_mime: [image/jpeg, image/png, application/pdf, audio/ogg]
+  max_read_messages: 50
+
+# Kill switch: false blocks every send for all agents.
+sends_enabled: true

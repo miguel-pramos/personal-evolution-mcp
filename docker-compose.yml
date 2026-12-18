@@ -1,0 +1,133 @@
+# Only caddy publishes ports. Every other service lives on internal networks.
+x-hardening: &hardening
+  restart: unless-stopped
+  security_opt: [no-new-privileges:true]
+  cap_drop: [ALL]
+  logging:
+    driver: json-file
+    options: { max-size: "10m", max-file: "5" }
+
+services:
+  caddy:
+    <<: *hardening
+    image: caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    cap_add: [NET_BIND_SERVICE]
+    read_only: true
+    ports: ["80:80", "443:443", "443:443/udp"]
+    environment:
+      DOMAIN: ${DOMAIN:?set DOMAIN}
+      ACME_EMAIL: ${ACME_EMAIL:?set ACME_EMAIL}
+      MCP_IP_ALLOWLIST: ${MCP_IP_ALLOWLIST:-0.0.0.0/0 ::/0}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    tmpfs: [/tmp]
+    networks: [edge, app]
+    depends_on: [mcp]
+    mem_limit: 256m
+    pids_limit: 100
+
+  mcp:
+    <<: *hardening
+    build: ./mcp
+    read_only: true
+    user: "1000:1000"
+    environment:
+      POLICY_PATH: /config/policy.yaml
+      MCP_ALLOWED_HOSTS: ${DOMAIN}
+      EVOLUTION_URL: http://evolution:8080
+      EVOLUTION_INSTANCE: ${EVOLUTION_INSTANCE:-personal}
+      EVOLUTION_INSTANCE_TOKEN: ${EVOLUTION_INSTANCE_TOKEN:?set EVOLUTION_INSTANCE_TOKEN}
+    volumes:
+      - ./policy.yaml:/config/policy.yaml:ro
+    tmpfs: [/tmp]
+    networks: [app, api]
+    depends_on: [evolution]
+    mem_limit: 256m
+    pids_limit: 100
+
+  evolution:
+    <<: *hardening
+    image: evoapicloud/evolution-api:v2.3.8@sha256:b2712c06caf333c7a7ade3bbbdd25f70c32abb74537ec75f786c24c99675deb3
+    environment:
+      SERVER_TYPE: http
+      SERVER_PORT: "8080"
+      SERVER_URL: http://evolution:8080
+      SERVER_DISABLE_MANAGER: "true"
+      SERVER_DISABLE_DOCS: "true"
+      CORS_ORIGIN: "*"   # not browser-reachable; a strict list rejects Origin-less server calls
+      AUTHENTICATION_API_KEY: ${EVOLUTION_GLOBAL_KEY:?set EVOLUTION_GLOBAL_KEY}
+      AUTHENTICATION_EXPOSE_IN_FETCH_INSTANCES: "false"
+      DEL_INSTANCE: "false"
+      DATABASE_PROVIDER: postgresql
+      DATABASE_CONNECTION_URI: postgresql://evolution:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/evolution?schema=evolution_api
+      DATABASE_CONNECTION_CLIENT_NAME: evolution
+      DATABASE_SAVE_DATA_INSTANCE: "true"
+      DATABASE_SAVE_DATA_NEW_MESSAGE: "true"
+      DATABASE_SAVE_MESSAGE_UPDATE: "false"
+      DATABASE_SAVE_DATA_CONTACTS: "true"
+      DATABASE_SAVE_DATA_CHATS: "true"
+      DATABASE_SAVE_DATA_LABELS: "false"
+      DATABASE_SAVE_DATA_HISTORIC: "false"
+      CACHE_REDIS_ENABLED: "false"
+      CACHE_LOCAL_ENABLED: "true"
+      WEBHOOK_GLOBAL_ENABLED: "false"
+      WEBSOCKET_ENABLED: "false"
+      RABBITMQ_ENABLED: "false"
+      SQS_ENABLED: "false"
+      KAFKA_ENABLED: "false"
+      PUSHER_ENABLED: "false"
+      S3_ENABLED: "false"
+      CHATWOOT_ENABLED: "false"
+      OPENAI_ENABLED: "false"
+      TYPEBOT_ENABLED: "false"
+      EVOLUTIONBOT_ENABLED: "false"
+      TELEMETRY_ENABLED: "false"
+      PROMETHEUS_METRICS: "false"
+      LOG_LEVEL: ERROR,WARN,INFO
+      LOG_BAILEYS: error
+      LOG_COLOR: "false"
+      CONFIG_SESSION_PHONE_CLIENT: Evolution
+      CONFIG_SESSION_PHONE_NAME: Chrome
+      QRCODE_LIMIT: "10"
+    volumes:
+      - evolution_instances:/evolution/instances
+    networks: [api, db, egress]
+    depends_on:
+      postgres: { condition: service_healthy }
+    mem_limit: 1g
+    pids_limit: 300
+
+  postgres:
+    <<: *hardening
+    image: postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
+    # postgres entrypoint needs to chown/setuid to the postgres user on first boot
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID]
+    environment:
+      POSTGRES_DB: evolution
+      POSTGRES_USER: evolution
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U evolution -d evolution"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks: [db]
+    mem_limit: 512m
+    pids_limit: 200
+
+networks:
+  edge: {}                    # internet <-> caddy
+  egress: {}                  # evolution -> WhatsApp servers
+  app: { internal: true }     # caddy <-> mcp
+  api: { internal: true }     # mcp <-> evolution
+  db: { internal: true }      # evolution <-> postgres
+
+volumes:
+  caddy_data:
+  caddy_config:
+  evolution_instances:
+  postgres_data:
