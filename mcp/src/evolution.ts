@@ -1,4 +1,5 @@
 /** Minimal Evolution API v2 client. Uses the per-instance token, never the global key. */
+import type { GroupInfo } from "./policy.js";
 
 export class EvolutionError extends Error {}
 
@@ -25,15 +26,19 @@ export class Evolution {
     private readonly timeoutMs = 20_000,
   ) {}
 
-  private async post<T>(route: string, body: unknown): Promise<T> {
-    const url = `${this.baseUrl}/${route}/${encodeURIComponent(this.instance)}`;
+  private post<T>(route: string, body: unknown): Promise<T> {
+    return this.request<T>("POST", route, body);
+  }
+
+  private async request<T>(method: "GET" | "POST", route: string, body?: unknown, query = "", timeoutMs = this.timeoutMs): Promise<T> {
+    const url = `${this.baseUrl}/${route}/${encodeURIComponent(this.instance)}${query}`;
     let res: Response;
     try {
       res = await fetch(url, {
-        method: "POST",
-        headers: { "content-type": "application/json", apikey: this.token },
-        body: JSON.stringify(body),
-        signal: AbortSignal.timeout(this.timeoutMs),
+        method,
+        headers: body === undefined ? { apikey: this.token } : { "content-type": "application/json", apikey: this.token },
+        body: body === undefined ? undefined : JSON.stringify(body),
+        signal: AbortSignal.timeout(timeoutMs),
         redirect: "error",
       });
     } catch (e) {
@@ -54,6 +59,22 @@ export class Evolution {
     });
     // Defense in depth: never trust the filter alone.
     return (r.messages?.records ?? []).filter((m) => m.key?.remoteJid === remoteJid && (!id || m.key.id === id));
+  }
+
+  /** Every group the account is in, with community links. Slow with many groups (asks WhatsApp live). */
+  async fetchAllGroups(timeoutMs = 600_000): Promise<GroupInfo[]> {
+    const r = await this.request<unknown>("GET", "group/fetchAllGroups", undefined, "?getParticipants=false", timeoutMs);
+    if (!Array.isArray(r)) throw new EvolutionError("evolution group/fetchAllGroups: unexpected response");
+    const str = (v: unknown) => (typeof v === "string" ? v : undefined);
+    return r
+      .filter((g) => g && typeof g === "object" && typeof g.id === "string")
+      .map((g) => ({
+        id: g.id,
+        subject: str(g.subject),
+        linkedParent: str(g.linkedParent),
+        isCommunity: g.isCommunity === true,
+        isCommunityAnnounce: g.isCommunityAnnounce === true,
+      }));
   }
 
   getMedia(key: MessageKey) {

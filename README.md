@@ -51,6 +51,7 @@ Internet ──443──> central caddy (TLS) ──> mcp (bearer auth + policy)
 
 ## Operating
 
+- **Whole communities**: a `community:` entry in `policy.yaml` covers all groups of a community. The server fetches your group list from WhatsApp at boot, on HUP and every `GROUPS_REFRESH_MIN` minutes (30 by default) and caches it in `/state/groups.json`. On a first boot with no cache, community groups appear only after that fetch ends, which can take minutes. Anyone who can add groups to the community can widen what the agent sees, so give such entries `read` only unless you trust the community admins.
 - **Change the whitelist**: edit `policy.yaml`, then `docker compose kill -s HUP mcp`. If the file is invalid, the old policy stays and the error is logged. At boot, an invalid policy stops the server.
 - **Kill switch**: `sends_enabled: false`, then send HUP.
 - **Revoke an agent**: remove it from `policy.yaml`, then send HUP.

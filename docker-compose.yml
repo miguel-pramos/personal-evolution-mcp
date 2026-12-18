@@ -17,6 +17,8 @@ services:
     environment:
       POLICY_PATH: /config/policy.yaml
       STATE_PATH: /state/cursors.json   # per-agent read markers for unread counts
+      GROUPS_CACHE_PATH: /state/groups.json   # last community group list, kept across restarts
+      GROUPS_REFRESH_MIN: "30"
       MCP_ALLOWED_HOSTS: ${DOMAIN:?set DOMAIN}
       EVOLUTION_URL: http://evolution:8080
       EVOLUTION_INSTANCE: ${EVOLUTION_INSTANCE:-personal}

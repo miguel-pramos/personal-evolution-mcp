@@ -43,6 +43,13 @@ beforeAll(async () => {
     if (req.url!.startsWith("/chat/getBase64FromMediaMessage/"))
       return void res.end(JSON.stringify({ mimetype: "image/png", base64: PNG, fileName: "x.png" }));
     if (req.url!.startsWith("/message/")) return void res.end(JSON.stringify({ key: { id: "SENT1" } }));
+    if (req.url!.startsWith("/group/fetchAllGroups/"))
+      return void res.end(
+        JSON.stringify([
+          { id: "120363046098907169@g.us", subject: "Comunidade", isCommunity: true },
+          { id: "120363000000000001@g.us", subject: "Sub Grupo", linkedParent: "120363046098907169@g.us" },
+        ]),
+      );
     res.writeHead(404).end("{}");
   });
   await new Promise<void>((r) => fake.listen(0, "127.0.0.1", r));
@@ -56,8 +63,9 @@ beforeAll(async () => {
   joao: { jid: "${JID}", perms: [read, send_text, send_media] }
   grupo: { jid: "120363012345678901@g.us", perms: [read] }
   outro: { jid: "${OTHER_JID}", perms: [read, send_text] }
+  comm: { community: "120363046098907169@g.us", perms: [read] }
 agents:
-  claude: { token_sha256: "${createHash("sha256").update(TOKEN).digest("hex")}", chats: [joao, grupo] }
+  claude: { token_sha256: "${createHash("sha256").update(TOKEN).digest("hex")}", chats: [joao, grupo, comm] }
 limits: { send_per_chat_per_min: 2, media_mime: [image/png] }
 `,
   );
@@ -74,7 +82,12 @@ limits: { send_per_chat_per_min: 2, media_mime: [image/png] }
     stdio: ["ignore", "pipe", "inherit"],
   });
   await new Promise<void>((resolve, reject) => {
-    proc.stdout!.on("data", (d) => String(d).includes('"listening"') && resolve());
+    // Wait for both the HTTP listener and the first community group fetch.
+    let out = "";
+    proc.stdout!.on("data", (d) => {
+      out += d;
+      if (out.includes('"listening"') && out.includes('"groups_refreshed"')) resolve();
+    });
     proc.on("exit", (c) => reject(new Error(`server exited ${c}`)));
   });
 });
@@ -111,7 +124,7 @@ describe("e2e", () => {
   it("lists only allowed chats", async () => {
     const c = await connect();
     const r = JSON.parse(text(await c.callTool({ name: "list_chats", arguments: {} })));
-    expect(r.chats.map((x: any) => x.alias).sort()).toEqual(["grupo", "joao"]);
+    expect(r.chats.map((x: any) => x.alias).sort()).toEqual(["comm.sub-grupo", "grupo", "joao"]);
     expect(JSON.stringify(r)).not.toContain("whatsapp.net");
   });
 

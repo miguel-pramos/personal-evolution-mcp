@@ -132,3 +132,50 @@ describe("media validation", () => {
     expect(() => checkMedia(big, "image/png", small)).toThrow(/exceeds/);
   });
 });
+
+describe("communities", () => {
+  const COMM = "120363046098907169@g.us";
+  const raw = () => ({
+    chats: {
+      ger: { community: COMM, perms: ["read"], exclude: ["120363000000000003@g.us"] },
+      joao: { jid: "5511999999999@s.whatsapp.net", perms: ["read", "send_text"] },
+    },
+    agents: { claude: { token_sha256: h(TOKEN_A), chats: ["ger", "joao"] } },
+  });
+  const groups = [
+    { id: COMM, subject: "GER Unicamp", isCommunity: true },
+    { id: "120363000000000001@g.us", subject: "GER Unicamp", linkedParent: COMM, isCommunityAnnounce: true },
+    { id: "120363000000000002@g.us", subject: "[GER] Recursos Robóticos 🦆💰", linkedParent: COMM },
+    { id: "120363000000000003@g.us", subject: "Excluído", linkedParent: COMM },
+    { id: "120363000000000004@g.us", subject: "[GER] RH", linkedParent: COMM },
+    { id: "120363000000000005@g.us", subject: "[GER] RH", linkedParent: COMM },
+    { id: "120363000000000006@g.us", subject: "🦆🦆", linkedParent: COMM },
+    { id: "120363000000000007@g.us", subject: "Outra comunidade", linkedParent: "120363999999999999@g.us" },
+  ];
+
+  it("expands to subgroups with readable aliases, skipping parent, excluded and foreign groups", () => {
+    const p = Policy.parse(raw(), groups);
+    const list = p.chatsFor("claude");
+    expect(list.map((c) => c.alias).sort()).toEqual(
+      ["ger.000006", "ger.avisos", "ger.recursos-roboticos", "ger.rh", "ger.rh-2", "joao"].sort(),
+    );
+    expect(list.find((c) => c.alias === "ger.recursos-roboticos")!.name).toBe("[GER] Recursos Robóticos 🦆💰");
+    expect(p.authorize("claude", "ger.avisos", "read").jid).toBe("120363000000000001@g.us");
+    expect(() => p.authorize("claude", "ger.avisos", "send_text")).toThrow(Denied);
+    expect(() => p.authorize("claude", "ger", "read")).toThrow(Denied);
+  });
+  it("expands to nothing until groups are known, then refreshes", () => {
+    const p = Policy.parse(raw());
+    expect(p.hasCommunities).toBe(true);
+    expect(p.chatsFor("claude").map((c) => c.alias)).toEqual(["joao"]);
+    expect(p.withGroups(groups).chatsFor("claude")).toHaveLength(6);
+  });
+  it("rejects community entries with a jid or bad id", () => {
+    const b: any = raw();
+    b.chats.ger.jid = COMM;
+    expect(() => Policy.parse(b)).toThrow();
+    const c: any = raw();
+    c.chats.ger.community = "5511999999999@s.whatsapp.net";
+    expect(() => Policy.parse(c)).toThrow();
+  });
+});

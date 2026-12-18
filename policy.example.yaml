@@ -1,6 +1,10 @@
 # Default deny: agents only see the aliases listed under their "chats".
 # JID formats: <country+number>@s.whatsapp.net (contact), <id>@g.us (group).
 # Optional "lid": <digits>@lid, if WhatsApp stores this chat under a LID.
+# Community entry: "community: <id>@g.us" covers every group of that community, announcements
+# included, refetched every GROUPS_REFRESH_MIN. A group added to the community joins the whitelist.
+# Agents see them as "<alias>.<group name slug>" (announcements: "<alias>.avisos").
+# scripts/find-groups.sh lists communities and their groups.
 # Reload without restart: docker compose kill -s HUP mcp
 
 chats:
@@ -10,12 +14,16 @@ chats:
   familia:
     jid: "120363012345678901@g.us"
     perms: [read]
+  faculdade:
+    community: "120363046098907169@g.us"
+    perms: [read]
+    exclude: ["120363141328574332@g.us"]   # optional: groups of the community to leave out
 
 agents:
   claude:
     # scripts/new-token.sh prints a token and its sha256. Only the hash goes here.
     token_sha256: "0000000000000000000000000000000000000000000000000000000000000000"
-    chats: [joao, familia]
+    chats: [joao, familia, faculdade]
 
 limits:
   send_per_chat_per_min: 6

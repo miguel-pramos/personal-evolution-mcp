@@ -1,8 +1,10 @@
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { dirname } from "node:path";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { ReadCursors } from "./cursors.js";
 import { Evolution } from "./evolution.js";
-import { Policy, RateLimiter } from "./policy.js";
+import { Policy, RateLimiter, type GroupInfo } from "./policy.js";
 import { buildServer } from "./tools.js";
 
 function env(name: string, fallback?: string): string {
@@ -21,13 +23,66 @@ const MAX_BODY = 16 * 1024 * 1024;
 
 const evo = new Evolution(env("EVOLUTION_URL", "http://evolution:8080"), env("EVOLUTION_INSTANCE"), env("EVOLUTION_INSTANCE_TOKEN"));
 
+// Community groups: fetched from WhatsApp in the background, cached on disk so a restart keeps access.
+const GROUPS_CACHE_PATH = process.env.GROUPS_CACHE_PATH || undefined;
+const GROUPS_REFRESH_MS = Number(env("GROUPS_REFRESH_MIN", "30")) * 60_000;
+const GROUPS_RETRY_MS = 2 * 60_000;
+
+function loadGroupsCache(): GroupInfo[] | null {
+  if (!GROUPS_CACHE_PATH) return null;
+  try {
+    const g = JSON.parse(readFileSync(GROUPS_CACHE_PATH, "utf8"));
+    return Array.isArray(g) ? g : null;
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "ENOENT") console.error(JSON.stringify({ evt: "groups_cache_load_failed", reason: String(e) }));
+    return null;
+  }
+}
+
+function saveGroupsCache(groups: GroupInfo[]) {
+  if (!GROUPS_CACHE_PATH) return;
+  try {
+    mkdirSync(dirname(GROUPS_CACHE_PATH), { recursive: true });
+    writeFileSync(`${GROUPS_CACHE_PATH}.tmp`, JSON.stringify(groups), { mode: 0o600 });
+    renameSync(`${GROUPS_CACHE_PATH}.tmp`, GROUPS_CACHE_PATH);
+  } catch (e) {
+    console.error(JSON.stringify({ evt: "groups_cache_save_failed", reason: String(e) }));
+  }
+}
+
 // Fail closed: invalid policy at boot = exit.
-let policy = Policy.load(POLICY_PATH);
-console.log(JSON.stringify({ evt: "policy_loaded", agents: Object.keys(policy.data.agents).length, chats: Object.keys(policy.data.chats).length }));
+let policy = Policy.load(POLICY_PATH, loadGroupsCache());
+const logLoaded = (evt: string) =>
+  console.log(JSON.stringify({ evt, agents: Object.keys(policy.data.agents).length, chats: policy.chatCount, groups_known: policy.groups !== null }));
+logLoaded("policy_loaded");
+
+let refreshTimer: NodeJS.Timeout | undefined;
+let refreshing = false;
+async function refreshGroups() {
+  clearTimeout(refreshTimer);
+  if (!policy.hasCommunities || refreshing) return;
+  refreshing = true;
+  let next = GROUPS_REFRESH_MS;
+  try {
+    const groups = await evo.fetchAllGroups();
+    policy = policy.withGroups(groups);
+    saveGroupsCache(groups);
+    logLoaded("groups_refreshed");
+  } catch (e) {
+    next = GROUPS_RETRY_MS;
+    console.error(JSON.stringify({ evt: "groups_refresh_failed", reason: String(e) }));
+  } finally {
+    refreshing = false;
+  }
+  refreshTimer = setTimeout(() => void refreshGroups(), next).unref();
+}
+void refreshGroups();
+
 process.on("SIGHUP", () => {
   try {
-    policy = Policy.load(POLICY_PATH);
-    console.log(JSON.stringify({ evt: "policy_reloaded" }));
+    policy = Policy.load(POLICY_PATH, policy.groups);
+    logLoaded("policy_reloaded");
+    void refreshGroups();
   } catch (e) {
     console.error(JSON.stringify({ evt: "policy_reload_failed", reason: String(e) }));
   }

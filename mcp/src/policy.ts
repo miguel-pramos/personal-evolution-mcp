@@ -10,11 +10,22 @@ const JID_RE = /^(\d{6,20}@s\.whatsapp\.net|\d{6,40}(-\d{6,20})?@g\.us)$/;
 const LID_RE = /^\d{6,30}@lid$/;
 const ALIAS_RE = /^[a-z0-9][a-z0-9_-]{0,39}$/;
 
-const ChatSchema = z.strictObject({
+const GROUP_RE = /^\d{6,40}(-\d{6,20})?@g\.us$/;
+
+const SingleChatSchema = z.strictObject({
   jid: z.string().regex(JID_RE, "jid must be <digits>@s.whatsapp.net or <id>@g.us"),
   lid: z.string().regex(LID_RE).optional(),
   perms: z.array(z.enum(PERMS)).min(1),
 });
+
+/** Every group of a WhatsApp community (announcements included), resolved at runtime. */
+const CommunitySchema = z.strictObject({
+  community: z.string().regex(GROUP_RE, "community must be <id>@g.us"),
+  perms: z.array(z.enum(PERMS)).min(1),
+  exclude: z.array(z.string().regex(GROUP_RE)).default([]),
+});
+
+const ChatSchema = z.union([SingleChatSchema, CommunitySchema]);
 
 const AgentSchema = z.strictObject({
   token_sha256: z.string().regex(/^[0-9a-f]{64}$/, "token_sha256 must be 64 lowercase hex chars"),
@@ -51,7 +62,49 @@ const PolicySchema = z
   });
 
 export type PolicyData = z.infer<typeof PolicySchema>;
-export type Chat = z.infer<typeof ChatSchema> & { alias: string };
+export type Chat = z.infer<typeof SingleChatSchema> & { alias: string; name?: string };
+
+/** A group as reported by Evolution's fetchAllGroups. */
+export interface GroupInfo {
+  id: string;
+  subject?: string;
+  linkedParent?: string;
+  isCommunity?: boolean;
+  isCommunityAnnounce?: boolean;
+}
+
+const MAX_ALIAS = 40;
+
+function slugify(s: string): string {
+  return s
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+}
+
+/**
+ * Concrete chats for a community entry: "<alias>.<slug of group subject>", announcements as "<alias>.avisos".
+ * A leading "<alias>-" in the slug is dropped ("[GER] Quack!" in community "ger" becomes "ger.quack").
+ */
+export function expandCommunity(alias: string, c: z.infer<typeof CommunitySchema>, groups: GroupInfo[], taken: Set<string>): Chat[] {
+  const out: Chat[] = [];
+  const members = groups
+    .filter((g) => g.linkedParent === c.community && !g.isCommunity && GROUP_RE.test(g.id) && !c.exclude.includes(g.id))
+    .sort((a, b) => Number(!!b.isCommunityAnnounce) - Number(!!a.isCommunityAnnounce) || a.id.localeCompare(b.id));
+  for (const g of members) {
+    let slug = g.isCommunityAnnounce ? "avisos" : slugify(g.subject ?? "");
+    if (slug.startsWith(`${alias}-`)) slug = slug.slice(alias.length + 1);
+    if (!slug) slug = g.id.replace(/@g\.us$/, "").slice(-6);
+    const base = `${alias}.${slug}`.slice(0, MAX_ALIAS - 3).replace(/-+$/, "");
+    let name = base;
+    for (let i = 2; taken.has(name); i++) name = `${base}-${i}`;
+    taken.add(name);
+    out.push({ alias: name, name: g.subject, jid: g.id, perms: c.perms });
+  }
+  return out;
+}
 
 /** Error whose message is safe to show to the agent. */
 export class Denied extends Error {}
@@ -60,21 +113,50 @@ export const sha256 = (s: string) => createHash("sha256").update(s, "utf8").dige
 
 export class Policy {
   private readonly agents: { name: string; hash: Buffer; chats: Set<string> }[];
+  /** Effective chats by alias: single chats plus community groups expanded from `groups`. */
+  private readonly chats = new Map<string, Chat>();
 
-  constructor(readonly data: PolicyData) {
+  /** `groups` null = community groups not fetched yet: community entries expand to nothing. */
+  constructor(readonly data: PolicyData, readonly groups: GroupInfo[] | null = null) {
+    const expanded = new Map<string, string[]>(); // policy alias -> effective aliases
+    const taken = new Set(Object.keys(data.chats));
+    for (const [alias, c] of Object.entries(data.chats)) {
+      if ("jid" in c) {
+        this.chats.set(alias, { alias, ...c });
+        expanded.set(alias, [alias]);
+      } else {
+        const members = expandCommunity(alias, c, groups ?? [], taken);
+        for (const m of members) this.chats.set(m.alias, m);
+        expanded.set(alias, members.map((m) => m.alias));
+      }
+    }
     this.agents = Object.entries(data.agents).map(([name, a]) => ({
       name,
       hash: Buffer.from(a.token_sha256, "hex"),
-      chats: new Set(a.chats),
+      chats: new Set(a.chats.flatMap((c) => expanded.get(c) ?? [])),
     }));
   }
 
-  static parse(raw: unknown): Policy {
-    return new Policy(PolicySchema.parse(raw));
+  static parse(raw: unknown, groups: GroupInfo[] | null = null): Policy {
+    return new Policy(PolicySchema.parse(raw), groups);
   }
 
-  static load(path: string): Policy {
-    return Policy.parse(parse(readFileSync(path, "utf8")));
+  static load(path: string, groups: GroupInfo[] | null = null): Policy {
+    return Policy.parse(parse(readFileSync(path, "utf8")), groups);
+  }
+
+  /** Same policy with community groups re-expanded from a fresh group list. */
+  withGroups(groups: GroupInfo[]): Policy {
+    return new Policy(this.data, groups);
+  }
+
+  /** True when some chat entry is a community (groups must be fetched). */
+  get hasCommunities(): boolean {
+    return Object.values(this.data.chats).some((c) => "community" in c);
+  }
+
+  get chatCount(): number {
+    return this.chats.size;
   }
 
   get limits() {
@@ -91,21 +173,24 @@ export class Policy {
   }
 
   /** Chats visible to an agent, with effective perms. */
-  chatsFor(agent: string): { alias: string; perms: Perm[] }[] {
+  chatsFor(agent: string): { alias: string; name?: string; perms: Perm[] }[] {
     const a = this.agents.find((x) => x.name === agent);
     if (!a) return [];
-    return [...a.chats].map((alias) => ({ alias, perms: this.data.chats[alias]!.perms }));
+    return [...a.chats].map((alias) => {
+      const c = this.chats.get(alias)!;
+      return c.name === undefined ? { alias, perms: c.perms } : { alias, name: c.name, perms: c.perms };
+    });
   }
 
   /** Resolve alias to chat if agent holds perm on it. Throws Denied otherwise (same message for every case). */
   authorize(agent: string, alias: string, perm: Perm): Chat {
     const a = this.agents.find((x) => x.name === agent);
-    const chat = Object.hasOwn(this.data.chats, alias) ? this.data.chats[alias] : undefined;
+    const chat = this.chats.get(alias);
     if (!a || !chat || !a.chats.has(alias) || !chat.perms.includes(perm)) {
       throw new Denied(`chat "${alias}" not found or "${perm}" not permitted`);
     }
     if (perm !== "read" && !this.data.sends_enabled) throw new Denied("sending is disabled");
-    return { alias, ...chat };
+    return { ...chat };
   }
 }
 
