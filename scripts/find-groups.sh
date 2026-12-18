@@ -5,10 +5,24 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 set -a; . ./.env; set +a
 export FILTER="${1:-}"
-docker compose exec -T -e EVOLUTION_INSTANCE -e FILTER evolution node -e '
+export TIMEOUT_S="${TIMEOUT_S:-180}"
+docker compose exec -T -e EVOLUTION_INSTANCE -e FILTER -e TIMEOUT_S evolution node -e '
+const started = Date.now();
+const limit = Number(process.env.TIMEOUT_S);
+console.error(`Asking WhatsApp for all groups (can take minutes with many groups; timeout ${limit}s)...`);
+const ticker = setInterval(() => console.error(`  still waiting, ${Math.round((Date.now() - started) / 1000)}s`), 10_000);
 fetch(`http://127.0.0.1:8080/group/fetchAllGroups/${process.env.EVOLUTION_INSTANCE}?getParticipants=false`, {
   headers: { apikey: process.env.AUTHENTICATION_API_KEY },
+  signal: AbortSignal.timeout(limit * 1000),
+}).catch(e => {
+  clearInterval(ticker);
+  console.error(e.name === "TimeoutError"
+    ? `No answer after ${limit}s. Check the instance is connected and see: docker compose logs --tail 50 evolution. Retry with TIMEOUT_S=600 for very many groups.`
+    : `Request failed: ${e.message}`);
+  process.exit(1);
 }).then(async r => {
+  clearInterval(ticker);
+  console.error(`Answered in ${Math.round((Date.now() - started) / 1000)}s.`);
   const groups = await r.json().catch(() => null);
   if (!r.ok || !Array.isArray(groups)) {
     console.error(`Evolution returned HTTP ${r.status}:`, JSON.stringify(groups));

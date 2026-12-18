@@ -9,15 +9,19 @@ docker compose exec -T -e EVOLUTION_INSTANCE -e FILTER evolution node -e '
 const base = "http://127.0.0.1:8080";
 const inst = process.env.EVOLUTION_INSTANCE;
 const headers = { "content-type": "application/json", apikey: process.env.AUTHENTICATION_API_KEY };
-const call = async (method, path, body) => {
-  const r = await fetch(`${base}/${path}/${inst}`, { method, headers, body });
+const call = async (method, path, body, timeoutMs) => {
+  const r = await fetch(`${base}/${path}/${inst}`, { method, headers, body, signal: timeoutMs ? AbortSignal.timeout(timeoutMs) : undefined });
   return { r, data: await r.json().catch(() => null) };
 };
 (async () => {
   const [chats, contacts, groups] = await Promise.all([
     call("POST", "chat/findChats", "{}"),
     call("POST", "chat/findContacts", JSON.stringify({ where: {} })).catch(() => null),
-    call("GET", "group/fetchAllGroups", undefined).catch(() => null),
+    // Group subjects are a nice-to-have: give up after 30s instead of hanging.
+    call("GET", "group/fetchAllGroups", undefined, 30_000).catch(() => {
+      console.error("Group names unavailable (WhatsApp did not answer in 30s); groups may show without names.");
+      return null;
+    }),
   ]);
   if (!chats.r.ok || !Array.isArray(chats.data)) {
     console.error(`Evolution returned HTTP ${chats.r.status}:`, JSON.stringify(chats.data));
