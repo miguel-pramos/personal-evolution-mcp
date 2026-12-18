@@ -21,7 +21,13 @@ services:
       EVOLUTION_INSTANCE: ${EVOLUTION_INSTANCE:-personal}
       EVOLUTION_INSTANCE_TOKEN: ${EVOLUTION_INSTANCE_TOKEN:?set EVOLUTION_INSTANCE_TOKEN}
     volumes:
-      - ./policy.yaml:/config/policy.yaml:ro
+      # Long syntax: fail if policy.yaml is missing instead of creating a directory.
+      - type: bind
+        source: ./policy.yaml
+        target: /config/policy.yaml
+        read_only: true
+        bind:
+          create_host_path: false
     tmpfs: [/tmp]
     networks:
       caddy-net:
