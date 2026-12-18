@@ -15,8 +15,8 @@ Internet ──443──> central caddy (TLS) ──> mcp (bearer auth + policy)
 
 | tool | permission | what it does |
 |---|---|---|
-| `list_chats` | none | aliases + permissions visible to this agent |
-| `read_messages` | `read` | newest messages, paginated, wrapped in an "untrusted content" notice |
+| `list_chats` | none | aliases + permissions visible to this agent, plus `unread` per readable chat (messages from others since this agent last read it) |
+| `read_messages` | `read` | newest messages, paginated, wrapped in an "untrusted content" notice; flags `unread` and marks the chat read up to the newest one returned |
 | `get_media` | `read` | downloads media of a message (only if the message belongs to that chat) |
 | `send_text` | `send_text` | sends text (length cap, per-chat rate limit) |
 | `send_media` | `send_media` | sends base64 media (mime allowlist, magic bytes, size cap; no URLs, so no SSRF) |

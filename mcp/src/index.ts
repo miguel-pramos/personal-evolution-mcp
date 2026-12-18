@@ -1,5 +1,6 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { ReadCursors } from "./cursors.js";
 import { Evolution } from "./evolution.js";
 import { Policy, RateLimiter } from "./policy.js";
 import { buildServer } from "./tools.js";
@@ -33,6 +34,8 @@ process.on("SIGHUP", () => {
 });
 
 const sendLimiter = new RateLimiter();
+// Unset STATE_PATH keeps read markers in memory only (every chat looks unread after a restart).
+const cursors = new ReadCursors(process.env.STATE_PATH || undefined);
 const authFailures = new RateLimiter(15 * 60_000); // per IP, 15 min window
 const MAX_AUTH_FAILURES = 10;
 
@@ -79,7 +82,7 @@ const http = createServer(async (req, res) => {
     return deny(res, 400, "invalid body");
   }
 
-  const server = buildServer({ agent, policy: () => policy, evo, sendLimiter });
+  const server = buildServer({ agent, policy: () => policy, evo, sendLimiter, cursors });
   const transport = new StreamableHTTPServerTransport({
     sessionIdGenerator: undefined,
     enableJsonResponse: true,
