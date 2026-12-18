@@ -24,6 +24,15 @@ describe("policy validation", () => {
     const p = Policy.parse(base());
     expect(p.limits.send_per_chat_per_min).toBe(6);
     expect(p.data.sends_enabled).toBe(true);
+    expect(p.confirmSends("claude")).toBe(true);
+  });
+  it("confirm_sends can be turned off per agent; unknown agents must confirm", () => {
+    const raw = base();
+    (raw.agents.bot as any).confirm_sends = false;
+    const p = Policy.parse(raw);
+    expect(p.confirmSends("bot")).toBe(false);
+    expect(p.confirmSends("claude")).toBe(true);
+    expect(p.confirmSends("nobody")).toBe(true);
   });
   it("rejects unknown keys (strict)", () => {
     expect(() => Policy.parse({ ...base(), extra: 1 })).toThrow();

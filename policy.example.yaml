@@ -24,6 +24,9 @@ agents:
     # scripts/new-token.sh prints a token and its sha256. Only the hash goes here.
     token_sha256: "0000000000000000000000000000000000000000000000000000000000000000"
     chats: [joao, familia, faculdade]
+    # Every send asks you to confirm in the MCP client (elicitation). Default true.
+    # false only for agents with no human at the client: they then send without asking.
+    # confirm_sends: true
 
 limits:
   send_per_chat_per_min: 6

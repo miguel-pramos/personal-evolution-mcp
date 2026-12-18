@@ -18,8 +18,10 @@ Internet ──443──> central caddy (TLS) ──> mcp (bearer auth + policy)
 | `list_chats` | none | aliases + permissions visible to this agent, plus `unread` per readable chat (messages from others since this agent last read it) |
 | `read_messages` | `read` | newest messages, paginated, wrapped in an "untrusted content" notice; flags `unread` and marks the chat read up to the newest one returned |
 | `get_media` | `read` | downloads media of a message (only if the message belongs to that chat) |
-| `send_text` | `send_text` | sends text (length cap, per-chat rate limit) |
-| `send_media` | `send_media` | sends base64 media (mime allowlist, magic bytes, size cap; no URLs, so no SSRF) |
+| `send_text` | `send_text` | sends text (length cap, per-chat rate limit, user confirmation) |
+| `send_media` | `send_media` | sends base64 media (mime allowlist, magic bytes, size cap, user confirmation; no URLs, so no SSRF) |
+
+**Send confirmation**: by default every send asks you first, through MCP elicitation. Your MCP client shows the chat and the text (or file name, size and caption), and nothing goes out unless you accept. A client without elicitation support cannot send at all. For an agent with no human at the client, set `confirm_sends: false` on that agent in `policy.yaml`.
 
 ## Setup (VPS)
 
@@ -68,12 +70,14 @@ Internet ──443──> central caddy (TLS) ──> mcp (bearer auth + policy)
 | Token theft/brute force | 256+ bit random tokens; only sha256 stored; constant-time compare; 10 failures per IP in 15 min, then 429 |
 | Prompt injection from contacts | read results carry an explicit "untrusted content" notice. **This only reduces the risk.** Give send permissions only where you accept that a contact's message could steer the agent. |
 | Spam / runaway agent | per-chat send rate limit, text and media caps, global kill switch |
+| Agent sends on its own (prompt injection, mistakes) | every send waits for your confirmation through MCP elicitation (`confirm_sends`, on by default). The server trusts the client's answer: this stops the agent, not someone holding its token. |
 | SSRF via media URLs | URLs not accepted, base64 only |
 | DNS rebinding | Host header checked against `DOMAIN` |
 | Container breakout / lateral movement | `cap_drop: ALL`, `no-new-privileges`, non-root + read-only rootfs (mcp), memory/pids limits, isolated internal networks, images pinned by digest |
 | Evolution exposure | no published port, manager UI and docs disabled, telemetry and webhooks off, pairing via `docker compose exec` |
 
 Residual risks you accept:
+- Send confirmation relies on the MCP client. A stolen agent token, or a client that auto-accepts elicitation, sends without asking you.
 - Evolution stores **all** your messages (not only whitelisted ones) in Postgres on the VPS. Protect VPS access and backups.
 - Evolution and Baileys are unofficial WhatsApp clients. WhatsApp can ban numbers that use them. Use them sparingly.
 - Evolution needs internet egress, so it is not network-isolated outbound.

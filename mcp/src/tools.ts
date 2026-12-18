@@ -1,5 +1,6 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import type { RequestHandlerExtra } from "@modelcontextprotocol/sdk/shared/protocol.js";
+import type { CallToolResult, ServerNotification, ServerRequest } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { Evolution, EvolutionError, simplify, type MessageRecord } from "./evolution.js";
 import type { ReadCursors } from "./cursors.js";
@@ -25,11 +26,13 @@ function audit(agent: string, tool: string, chat: string | undefined, result: st
   console.log(JSON.stringify({ ts: new Date().toISOString(), evt: "tool", agent, tool, chat, result, ...extra }));
 }
 
+type Extra = RequestHandlerExtra<ServerRequest, ServerNotification>;
+
 /** Wrap handler: enforce policy errors as safe messages, hide internal errors, audit every call. */
-function guarded<A extends { chat?: string }>(ctx: Ctx, tool: string, fn: (args: A) => Promise<CallToolResult>) {
-  return async (args: A): Promise<CallToolResult> => {
+function guarded<A extends { chat?: string }>(ctx: Ctx, tool: string, fn: (args: A, extra: Extra) => Promise<CallToolResult>) {
+  return async (args: A, extra: Extra): Promise<CallToolResult> => {
     try {
-      const r = await fn(args);
+      const r = await fn(args, extra);
       audit(ctx.agent, tool, args.chat, "ok");
       return r;
     } catch (e) {
@@ -44,6 +47,8 @@ function guarded<A extends { chat?: string }>(ctx: Ctx, tool: string, fn: (args:
   };
 }
 
+/** Alias plus group name, for the confirmation dialog. */
+const label = (c: Chat) => (c.name ? `${c.alias} (${c.name})` : c.alias);
 const jidsOf = (c: Chat) => (c.lid ? [c.jid, c.lid] : [c.jid]);
 const tsOf = (m: MessageRecord) => Number(m.messageTimestamp ?? 0) || 0;
 
@@ -67,6 +72,51 @@ async function findOne(ctx: Ctx, chat: Chat, id: string): Promise<MessageRecord>
     if (m) return m;
   }
   throw new Denied("message not found in this chat");
+}
+
+/** How long a send waits for the human to answer the confirmation dialog. */
+const CONFIRM_TIMEOUT_MS = 5 * 60_000;
+
+/** Refuse early (before spending rate budget) when the agent needs confirmation and the client cannot ask. */
+function assertCanConfirm(ctx: Ctx, server: McpServer) {
+  if (ctx.policy().confirmSends(ctx.agent) && !server.server.getClientCapabilities()?.elicitation?.form) {
+    throw new Denied("sending needs the user's confirmation, but this MCP client does not support elicitation; nothing was sent");
+  }
+}
+
+/**
+ * Ask the human, through the MCP client (elicitation), to approve a send. Throws Denied unless they accept.
+ * Fails closed: a client without elicitation support cannot send while the agent has confirm_sends on.
+ * The server cannot prove a human answered; this guards against the agent acting on its own (e.g. prompt
+ * injection from a message), not against someone holding the agent's token.
+ */
+async function confirmSend(ctx: Ctx, server: McpServer, extra: Extra, tool: string, chat: string, summary: string) {
+  if (!ctx.policy().confirmSends(ctx.agent)) return;
+  assertCanConfirm(ctx, server);
+  let action: string;
+  try {
+    const r = await server.server.elicitInput(
+      {
+        mode: "form",
+        message: `Agent "${ctx.agent}" wants to send to WhatsApp chat "${chat}".\n\n${summary}\n\nAccept to send it, decline to block it.`,
+        requestedSchema: { type: "object", properties: {} },
+      },
+      { relatedRequestId: extra.requestId, signal: extra.signal, timeout: CONFIRM_TIMEOUT_MS },
+    );
+    action = r.action;
+  } catch (e) {
+    audit(ctx.agent, tool, chat, "confirm_failed", { reason: String(e) });
+    throw new Denied("the user's confirmation could not be obtained (timed out or failed); nothing was sent");
+  }
+  audit(ctx.agent, tool, chat, `confirm_${action}`);
+  if (action !== "accept") throw new Denied(`the user did not approve this message (${action}); nothing was sent`);
+}
+
+/** After the user decided: the policy may have changed meanwhile (HUP, kill switch). Send only to the approved JID. */
+function recheck(ctx: Ctx, approved: Chat, perm: "send_text" | "send_media"): string {
+  const now = ctx.policy().authorize(ctx.agent, approved.alias, perm);
+  if (now.jid !== approved.jid) throw new Denied("chat changed while waiting for confirmation; nothing was sent");
+  return now.jid;
 }
 
 export function buildServer(ctx: Ctx): McpServer {
@@ -155,12 +205,15 @@ export function buildServer(ctx: Ctx): McpServer {
       inputSchema: { chat: alias, text: z.string().min(1) },
       annotations: { destructiveHint: false, openWorldHint: true },
     },
-    guarded(ctx, "send_text", async ({ chat, text }) => {
+    guarded(ctx, "send_text", async ({ chat, text }, extra) => {
       const p = ctx.policy();
       const c = p.authorize(ctx.agent, chat, "send_text");
       if (text.length > p.limits.max_text_chars) throw new Denied(`text exceeds ${p.limits.max_text_chars} chars`);
+      assertCanConfirm(ctx, server);
+      // Rate limit before asking, so a looping agent cannot flood the user with dialogs.
       if (!ctx.sendLimiter.take(c.alias, p.limits.send_per_chat_per_min)) throw new Denied("rate limit: too many sends to this chat");
-      const r = await ctx.evo.sendText(c.jid, text);
+      await confirmSend(ctx, server, extra, "send_text", label(c), `Text:\n${text}`);
+      const r = await ctx.evo.sendText(recheck(ctx, c, "send_text"), text);
       return ok({ sent: true, id: r.key?.id ?? null });
     }),
   );
@@ -178,12 +231,16 @@ export function buildServer(ctx: Ctx): McpServer {
       },
       annotations: { destructiveHint: false, openWorldHint: true },
     },
-    guarded(ctx, "send_media", async ({ chat, base64, mimetype, file_name, caption }) => {
+    guarded(ctx, "send_media", async ({ chat, base64, mimetype, file_name, caption }, extra) => {
       const p = ctx.policy();
       const c = p.authorize(ctx.agent, chat, "send_media");
       const mediatype = checkMedia(base64, mimetype, p.limits);
+      assertCanConfirm(ctx, server);
       if (!ctx.sendLimiter.take(c.alias, p.limits.send_per_chat_per_min)) throw new Denied("rate limit: too many sends to this chat");
-      const r = await ctx.evo.sendMedia(c.jid, { mediatype, mimetype, media: base64, fileName: file_name, caption });
+      const kb = Math.ceil((base64.length * 3) / 4 / 1024);
+      const summary = [`File: ${file_name ?? "(no name)"} (${mimetype}, ${kb} KB)`, caption ? `Caption:\n${caption}` : "No caption."].join("\n");
+      await confirmSend(ctx, server, extra, "send_media", label(c), summary);
+      const r = await ctx.evo.sendMedia(recheck(ctx, c, "send_media"), { mediatype, mimetype, media: base64, fileName: file_name, caption });
       return ok({ sent: true, id: r.key?.id ?? null });
     }),
   );

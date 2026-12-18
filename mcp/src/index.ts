@@ -1,7 +1,10 @@
+import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { dirname } from "node:path";
+import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import { ReadCursors } from "./cursors.js";
 import { Evolution } from "./evolution.js";
 import { Policy, RateLimiter, type GroupInfo } from "./policy.js";
@@ -112,12 +115,44 @@ async function readJson(req: IncomingMessage): Promise<unknown> {
 // Central Caddy overwrites X-Forwarded-For with the real client IP (keep trusted_proxies unset there).
 const clientIp = (req: IncomingMessage) => (req.headers["x-forwarded-for"] as string | undefined)?.split(",")[0]?.trim() ?? req.socket.remoteAddress ?? "?";
 
+// Sessions: elicitation (send confirmation) is a server-to-client request answered by a later POST,
+// so that POST must reach the same server instance. Each session is bound to the agent that opened it.
+interface Session {
+  agent: string;
+  server: McpServer;
+  transport: StreamableHTTPServerTransport;
+  lastSeen: number;
+}
+const sessions = new Map<string, Session>();
+const SESSION_IDLE_MS = Number(env("SESSION_IDLE_MIN", "60")) * 60_000;
+const MAX_SESSIONS_PER_AGENT = 20;
+
+function closeSession(id: string) {
+  const s = sessions.get(id);
+  if (!s) return;
+  sessions.delete(id);
+  void s.transport.close();
+  void s.server.close();
+}
+
+setInterval(() => {
+  const now = Date.now();
+  for (const [id, s] of sessions) if (now - s.lastSeen > SESSION_IDLE_MS) closeSession(id);
+}, 60_000).unref();
+
+/** Drop the least recently used sessions of an agent beyond the cap (clients that never send DELETE). */
+function capSessions(agent: string) {
+  const mine = [...sessions].filter(([, s]) => s.agent === agent).sort((a, b) => a[1].lastSeen - b[1].lastSeen);
+  for (const [id] of mine.slice(0, Math.max(0, mine.length - MAX_SESSIONS_PER_AGENT + 1))) closeSession(id);
+}
+
 const http = createServer(async (req, res) => {
   const url = new URL(req.url ?? "/", "http://x");
   if (url.pathname === "/healthz" && req.method === "GET") return void res.writeHead(200).end("ok");
   if (url.pathname !== "/mcp") return deny(res, 404, "not found");
-  // Stateless server: no SSE stream / session deletion.
-  if (req.method !== "POST") return deny(res, 405, "method not allowed", { allow: "POST" });
+  if (req.method !== "POST" && req.method !== "GET" && req.method !== "DELETE") {
+    return deny(res, 405, "method not allowed", { allow: "GET, POST, DELETE" });
+  }
 
   const ip = clientIp(req);
   const auth = req.headers.authorization ?? "";
@@ -131,24 +166,39 @@ const http = createServer(async (req, res) => {
   }
 
   let body: unknown;
-  try {
-    body = await readJson(req);
-  } catch {
-    return deny(res, 400, "invalid body");
+  if (req.method === "POST") {
+    try {
+      body = await readJson(req);
+    } catch {
+      return deny(res, 400, "invalid body");
+    }
   }
 
-  const server = buildServer({ agent, policy: () => policy, evo, sendLimiter, cursors });
-  const transport = new StreamableHTTPServerTransport({
-    sessionIdGenerator: undefined,
-    enableJsonResponse: true,
-    enableDnsRebindingProtection: true,
-    allowedHosts: ALLOWED_HOSTS,
-  });
-  res.on("close", () => {
-    void transport.close();
-    void server.close();
-  });
+  const sid = req.headers["mcp-session-id"];
   try {
+    if (typeof sid === "string") {
+      const s = sessions.get(sid);
+      // Another agent's session looks the same as a missing one.
+      if (!s || s.agent !== agent) return deny(res, 404, "session not found");
+      s.lastSeen = Date.now();
+      return void (await s.transport.handleRequest(req, res, body));
+    }
+    if (req.method !== "POST" || !isInitializeRequest(body)) return deny(res, 400, "missing mcp-session-id");
+
+    const server = buildServer({ agent, policy: () => policy, evo, sendLimiter, cursors });
+    const transport = new StreamableHTTPServerTransport({
+      sessionIdGenerator: () => randomUUID(),
+      enableDnsRebindingProtection: true,
+      allowedHosts: ALLOWED_HOSTS,
+      onsessioninitialized: (id) => {
+        capSessions(agent);
+        sessions.set(id, { agent, server, transport, lastSeen: Date.now() });
+      },
+      onsessionclosed: (id) => closeSession(id),
+    });
+    transport.onclose = () => {
+      if (transport.sessionId) sessions.delete(transport.sessionId);
+    };
     await server.connect(transport);
     await transport.handleRequest(req, res, body);
   } catch (e) {

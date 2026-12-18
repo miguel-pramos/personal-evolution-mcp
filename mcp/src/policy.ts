@@ -30,6 +30,8 @@ const ChatSchema = z.union([SingleChatSchema, CommunitySchema]);
 const AgentSchema = z.strictObject({
   token_sha256: z.string().regex(/^[0-9a-f]{64}$/, "token_sha256 must be 64 lowercase hex chars"),
   chats: z.array(z.string()).min(1),
+  /** Ask the human (MCP elicitation) before every send. Off only for agents with no human at the client. */
+  confirm_sends: z.boolean().default(true),
 });
 
 const LimitsSchema = z.strictObject({
@@ -170,6 +172,11 @@ export class Policy {
     let found: string | null = null;
     for (const a of this.agents) if (timingSafeEqual(h, a.hash)) found = a.name;
     return found;
+  }
+
+  /** Whether sends by this agent need human confirmation. Unknown agents: true (fail closed). */
+  confirmSends(agent: string): boolean {
+    return Object.hasOwn(this.data.agents, agent) ? this.data.agents[agent]!.confirm_sends : true;
   }
 
   /** Chats visible to an agent, with effective perms. */

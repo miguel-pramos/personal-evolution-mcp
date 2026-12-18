@@ -7,12 +7,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { ElicitRequestSchema, LATEST_PROTOCOL_VERSION } from "@modelcontextprotocol/sdk/types.js";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 const TOKEN = "t".repeat(48);
+const BOT_TOKEN = "b".repeat(48); // agent with confirm_sends: false
 const INSTANCE_TOKEN = "instance-token";
 const JID = "5511999999999@s.whatsapp.net";
 const OTHER_JID = "5511777777777@s.whatsapp.net";
+const FRIEND_JID = "5511666666666@s.whatsapp.net"; // for declined sends, so they don't eat joao's rate budget
 const MCP_PORT = 39123;
 const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(24)]).toString("base64");
 
@@ -63,9 +66,11 @@ beforeAll(async () => {
   joao: { jid: "${JID}", perms: [read, send_text, send_media] }
   grupo: { jid: "120363012345678901@g.us", perms: [read] }
   outro: { jid: "${OTHER_JID}", perms: [read, send_text] }
+  amigo: { jid: "${FRIEND_JID}", perms: [send_text] }
   comm: { community: "120363046098907169@g.us", perms: [read] }
 agents:
-  claude: { token_sha256: "${createHash("sha256").update(TOKEN).digest("hex")}", chats: [joao, grupo, comm] }
+  claude: { token_sha256: "${createHash("sha256").update(TOKEN).digest("hex")}", chats: [joao, grupo, comm, amigo] }
+  bot: { token_sha256: "${createHash("sha256").update(BOT_TOKEN).digest("hex")}", chats: [outro], confirm_sends: false }
 limits: { send_per_chat_per_min: 2, media_mime: [image/png] }
 `,
   );
@@ -99,10 +104,21 @@ afterAll(() => {
 
 const url = new URL(`http://127.0.0.1:${MCP_PORT}/mcp`);
 
-async function connect(token = TOKEN) {
-  const client = new Client({ name: "e2e", version: "0" });
-  await client.connect(new StreamableHTTPClientTransport(url, { requestInit: { headers: { authorization: `Bearer ${token}` } } }));
-  return client;
+type Answer = "accept" | "decline" | "cancel";
+const prompts: string[] = [];
+
+/** answer: how the fake human answers send confirmations; null = client without elicitation support. */
+async function connect(token = TOKEN, answer: Answer | null = "accept") {
+  const client = new Client({ name: "e2e", version: "0" }, { capabilities: answer ? { elicitation: { form: {} } } : {} });
+  if (answer) {
+    client.setRequestHandler(ElicitRequestSchema, async (req) => {
+      prompts.push(req.params.message);
+      return { action: answer };
+    });
+  }
+  const transport = new StreamableHTTPClientTransport(url, { requestInit: { headers: { authorization: `Bearer ${token}` } } });
+  await client.connect(transport);
+  return Object.assign(client, { sessionId: transport.sessionId! });
 }
 const text = (r: any) => r.content[0].text as string;
 
@@ -116,7 +132,7 @@ describe("e2e", () => {
     const { request } = await import("node:http");
     const status = await new Promise<number>((resolve) => {
       const req = request({ host: "127.0.0.1", port: MCP_PORT, path: "/mcp", method: "POST", headers: { host: "evil.com", authorization: `Bearer ${TOKEN}`, "content-type": "application/json", accept: "application/json, text/event-stream" } }, (res) => resolve(res.statusCode!));
-      req.end(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }));
+      req.end(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: LATEST_PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: "x", version: "0" } } }));
     });
     expect(status).toBe(403);
   });
@@ -124,7 +140,7 @@ describe("e2e", () => {
   it("lists only allowed chats", async () => {
     const c = await connect();
     const r = JSON.parse(text(await c.callTool({ name: "list_chats", arguments: {} })));
-    expect(r.chats.map((x: any) => x.alias).sort()).toEqual(["comm.sub-grupo", "grupo", "joao"]);
+    expect(r.chats.map((x: any) => x.alias).sort()).toEqual(["amigo", "comm.sub-grupo", "grupo", "joao"]);
     expect(JSON.stringify(r)).not.toContain("whatsapp.net");
   });
 
@@ -154,7 +170,52 @@ describe("e2e", () => {
     expect(good.content[1]).toMatchObject({ type: "image", mimeType: "image/png" });
   });
 
-  it("sends text and media to the whitelisted JID, then rate limits", async () => {
+  it("keeps sessions per agent", async () => {
+    const c = await connect();
+    const post = (token: string, sid?: string) =>
+      fetch(url, {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json", accept: "application/json, text/event-stream", ...(sid ? { "mcp-session-id": sid } : {}) },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 9, method: "tools/list" }),
+      });
+    expect((await post(BOT_TOKEN, c.sessionId)).status).toBe(404); // another agent's session
+    expect((await post(TOKEN, "nope")).status).toBe(404);
+    expect((await post(TOKEN)).status).toBe(400); // no session, not initialize
+  });
+
+  it("asks the user before sending and sends nothing on decline", async () => {
+    calls.length = 0;
+    prompts.length = 0;
+    for (const answer of ["decline", "cancel"] as const) {
+      const c = await connect(TOKEN, answer);
+      const r = await c.callTool({ name: "send_text", arguments: { chat: "amigo", text: "não mande" } });
+      expect(r.isError).toBe(true);
+      expect(text(r)).toMatch(/did not approve/);
+    }
+    expect(prompts).toHaveLength(2);
+    expect(prompts[0]).toContain('"amigo"');
+    expect(prompts[0]).toContain("não mande");
+    expect(calls.filter((x) => x.path.startsWith("/message/"))).toHaveLength(0);
+  });
+
+  it("refuses to send from a client without elicitation", async () => {
+    calls.length = 0;
+    const c = await connect(TOKEN, null);
+    const r = await c.callTool({ name: "send_text", arguments: { chat: "amigo", text: "x" } });
+    expect(text(r)).toMatch(/does not support elicitation/);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("sends without asking when confirm_sends is false", async () => {
+    calls.length = 0;
+    prompts.length = 0;
+    const c = await connect(BOT_TOKEN);
+    expect(JSON.parse(text(await c.callTool({ name: "send_text", arguments: { chat: "outro", text: "auto" } }))).sent).toBe(true);
+    expect(prompts).toHaveLength(0);
+    expect(calls.map((x) => x.body.number)).toEqual([OTHER_JID]);
+  });
+
+  it("sends text and media to the whitelisted JID after confirmation, then rate limits", async () => {
     const c = await connect();
     calls.length = 0;
     expect(JSON.parse(text(await c.callTool({ name: "send_text", arguments: { chat: "joao", text: "ola" } }))).sent).toBe(true);
